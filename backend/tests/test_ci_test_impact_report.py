@@ -133,9 +133,10 @@ def phase_failures(exit_code, phases, expected):
     return failures if exit_code == expected_exit else None
 
 
-def run_sample(repo, label, files):
-    """Execute only the two known synthetic tests, each in its reported file."""
-    nodes = {node.partition("::")[0]: node for node in (DIRECT, CONSUMER)}
+def run_sample(repo, label, nodes, files=None):
+    """Execute the full synthetic sample or an explicit nonempty candidate list."""
+    if files is None:
+        files = list(nodes)
     if not files or not set(files) <= nodes.keys():
         return None
     result = repo.parent / f"{label}.json"
@@ -169,17 +170,25 @@ def replay_verdict(report, baseline, candidate, full):
     return "miss" if candidate else "hypothetical_false_green"
 
 
-@pytest.mark.parametrize("registration", ["conftest.py", "test_consumer.py"])
-def test_fixture_teardown_replay(tmp_path, registration):
+@pytest.mark.parametrize(
+    ("registration", "direct", "consumer"),
+    [
+        ("conftest.py", "tests/test_direct.py", "tests/test_consumer.py"),
+        ("test_consumer.py", "tests/test_direct.py", "tests/test_consumer.py"),
+        ("test_a.py", "tests/test_a.py", "tests/test_b.py"),
+    ],
+)
+def test_fixture_teardown_replay(tmp_path, registration, direct, consumer):
+    nodes = {direct: f"{direct}::test_direct", consumer: f"{consumer}::test_consumer"}
     files = {
         ROUTE: "def suggest(): return 1\n",
-        "backend/.test_durations": json.dumps({DIRECT: 1, CONSUMER: 1}),
+        "backend/.test_durations": json.dumps(dict.fromkeys(nodes.values(), 1)),
         "backend/pytest.ini": "[pytest]\n",
         "backend/phase_probe.py": PHASE_PROBE,
         # An ordinary bare string must not trigger affected_conftest.
         "backend/tests/conftest.py": 'labels = ["fixture_helpers"]\n',
-        "backend/tests/test_direct.py": "from app.gateway.routers import suggestions\n\ndef test_direct():\n    assert suggestions.suggest() > 0\n",
-        "backend/tests/test_consumer.py": "def test_consumer(current):\n    assert current == 1\n",
+        f"backend/{direct}": "from app.gateway.routers import suggestions\n\ndef test_direct():\n    assert suggestions.suggest() > 0\n",
+        f"backend/{consumer}": "def test_consumer(current):\n    assert current == 1\n",
         "backend/tests/fixture_helpers.py": """\
 import pytest
 from app.gateway.routers import suggestions
@@ -193,24 +202,34 @@ def current():
     path = f"backend/tests/{registration}"
     files[path] = 'pytest_plugins = ["fixture_helpers"]\n' + files[path]
     repo = init_checkout(tmp_path / "sample", files)
-    suite = ["tests/test_direct.py", "tests/test_consumer.py"]
-    baseline = run_sample(repo, "baseline", suite)
+    baseline = run_sample(repo, "baseline", nodes)
     assert baseline == set()
 
     data = run_report(repo, {ROUTE: "def suggest(): return 2\n"}, merge=True)
     assert data["changed_paths"] == [{"status": "M", "path": ROUTE}]
     assert data["head_sha"] != data["analysis_commit"]
-    candidate = run_sample(repo, "candidate", data["candidate_test_files"])
-    full = run_sample(repo, "full", suite)
-    assert full == {(CONSUMER, "teardown")}
+    candidate = run_sample(repo, "candidate", nodes, data["candidate_test_files"])
+    full = run_sample(repo, "full", nodes)
+    assert full == {(nodes[consumer], "teardown")}
     assert replay_verdict(data, baseline, candidate, full) == "covered"
     assert candidate == full
-    if registration == "conftest.py":
-        assert data["status"] == "full_suite_fallback"
-        assert data["fallback_reasons"] == ["affected_conftest"]
-    else:
-        assert data["status"] == "pilot_candidate"
-        assert data["fallback_reasons"] == []
+    assert data["candidate_test_files"] == sorted(nodes)
+    assert data["status"] == "full_suite_fallback"
+    assert data["fallback_reasons"] == ["affected_conftest" if registration == "conftest.py" else "affected_pytest_plugin"]
+
+
+def test_unaffected_plugin_in_direct_test_does_not_force_fallback(tmp_path):
+    files = {
+        ROUTE: "def suggest(): return 1\n",
+        "backend/.test_durations": json.dumps({DIRECT: 1, CONSUMER: 1}),
+        "backend/tests/test_direct.py": 'from app.gateway.routers import suggestions\npytest_plugins = ["unrelated"]\n',
+        "backend/tests/unrelated.py": "raise AssertionError('must not import plugins')\n",
+        "backend/tests/test_consumer.py": "def test_consumer(): pass\n",
+    }
+    data = run_report(init_checkout(tmp_path, files), {ROUTE: "def suggest(): return 2\n"})
+    assert data["status"] == "pilot_candidate"
+    assert data["fallback_reasons"] == []
+    assert data["candidate_test_files"] == ["tests/test_direct.py"]
 
 
 @pytest.mark.parametrize(
@@ -240,10 +259,19 @@ def test_pytest_plugins_literal_declarations(tmp_path, declaration):
 
 
 @pytest.mark.parametrize("registration", ["conftest.py", "test_consumer.py"])
-def test_unresolved_pytest_plugins_falls_back_without_executing(tmp_path, registration):
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "pytest_plugins = {expr}",
+        "pytest_plugins = []\npytest_plugins.append({expr})",
+        "pytest_plugins = []\npytest_plugins.extend([{expr}])",
+    ],
+    ids=["assignment", "append", "extend"],
+)
+def test_unresolved_pytest_plugins_falls_back_without_executing(tmp_path, registration, declaration):
     marker = tmp_path / "executed"
     expression = f'__import__("pathlib").Path({str(marker)!r}).write_text("executed")'
-    declaration = f"pytest_plugins = {expression}\n"
+    declaration = declaration.format(expr=expression) + "\n"
     files = {
         ROUTE: "def suggest(): return 1\n",
         "backend/.test_durations": json.dumps({"tests/test_direct.py::test_direct": 1, "tests/test_consumer.py::test_consumer": 1}),
@@ -255,7 +283,7 @@ def test_unresolved_pytest_plugins_falls_back_without_executing(tmp_path, regist
     repo = init_checkout(tmp_path / "sample", files)
     data = run_report(repo, {ROUTE: "def suggest(): return 2\n"})
     assert data["status"] == "full_suite_fallback"
-    assert "unresolved_pytest_plugins" in data["fallback_reasons"]
+    assert data["fallback_reasons"] == ["unresolved_pytest_plugins"]
     assert not marker.exists()
 
 
